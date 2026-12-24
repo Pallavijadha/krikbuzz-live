@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import time
 
 from groq import Groq
 from sqlalchemy import func, select
@@ -11,12 +12,15 @@ from app.db.session import SessionLocal
 from app.models.ball import Ball
 from app.models.commentary import Commentary
 from app.models.innings import Innings
+from app.models.match import Match
 from app.services.websocket_manager import manager
+
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 3
 WORKER_POLL_INTERVAL = 1
+PARTIAL_BATCH_WAIT = 8
 RETRY_INTERVAL = 10
 
 client = (
@@ -27,7 +31,7 @@ client = (
 
 
 def build_delivery_data(db, ball: Ball) -> dict:
-    """Build factual data for one delivery using stored database records."""
+    """Build factual delivery context directly from database records."""
 
     innings = db.get(Innings, ball.innings_id)
 
@@ -35,20 +39,27 @@ def build_delivery_data(db, ball: Ball) -> dict:
         raise ValueError(f"Innings not found for ball {ball.id}")
 
     previous_balls = db.scalars(
-        select(Ball).where(
+        select(Ball)
+        .where(
             Ball.innings_id == ball.innings_id,
             Ball.seq <= ball.seq,
-        ).order_by(Ball.seq)
+        )
+        .order_by(Ball.seq)
     ).all()
+
+    score = sum(item.total_runs for item in previous_balls)
+    wickets = sum(1 for item in previous_balls if item.is_wicket)
+    legal_balls = sum(1 for item in previous_balls if item.is_legal)
 
     return {
         "seq": ball.seq,
-        "innings": innings.innings_number,
+        "innings_number": innings.innings_number,
         "batting_team": innings.batting_team,
         "bowling_team": innings.bowling_team,
-        "over": ball.over_number,
-        "ball": ball.ball_number,
+        "over_number": ball.over_number,
+        "ball_number": ball.ball_number,
         "striker": ball.striker,
+        "non_striker": ball.non_striker,
         "bowler": ball.bowler,
         "batter_runs": ball.batter_runs,
         "extra_runs": ball.extra_runs,
@@ -58,15 +69,9 @@ def build_delivery_data(db, ball: Ball) -> dict:
         "is_wicket": ball.is_wicket,
         "wicket_type": ball.wicket_type,
         "dismissed_player": ball.dismissed_player,
-        "score_after_delivery": sum(
-            item.total_runs for item in previous_balls
-        ),
-        "wickets_after_delivery": sum(
-            1 for item in previous_balls if item.is_wicket
-        ),
-        "legal_balls_after_delivery": sum(
-            1 for item in previous_balls if item.is_legal
-        ),
+        "score_after_delivery": score,
+        "wickets_after_delivery": wickets,
+        "legal_balls_after_delivery": legal_balls,
     }
 
 
@@ -74,14 +79,14 @@ def generate_commentary_batch(
     match_id: str,
     sequences: list[int],
 ) -> list[dict] | None:
-    """
-    Generate commentary for multiple deliveries in one Groq request.
-    Save each commentary against its corresponding ball.
-    """
+    """Generate and persist AI commentary for a batch of deliveries."""
 
     if client is None:
         logger.error("Groq API key is not configured.")
         return None
+
+    if not sequences:
+        return []
 
     with SessionLocal() as db:
         try:
@@ -95,9 +100,12 @@ def generate_commentary_batch(
             ).all()
 
             if len(balls) != len(sequences):
-                raise ValueError("One or more requested balls were not found.")
+                raise ValueError(
+                    "One or more requested balls were not found."
+                )
 
             contexts = []
+            pending_balls = []
 
             for ball in balls:
                 existing = db.execute(
@@ -110,40 +118,43 @@ def generate_commentary_batch(
                     continue
 
                 contexts.append(build_delivery_data(db, ball))
+                pending_balls.append(ball)
 
             if not contexts:
                 return []
 
             prompt = f"""
-Generate one separate cricket commentary sentence for every
-delivery in the supplied JSON data.
+Write one short, factual cricket commentary sentence for each delivery.
 
-STRICT RULES:
-1. Use only the supplied data.
-2. Return exactly one commentary for each supplied sequence number.
-3. Never omit or duplicate a sequence number.
-4. Never invent match events, player reactions, shot locations,
-   statistics, targets or results.
-5. Mention a wicket only when is_wicket is true.
-6. Mention dismissal details only when explicitly supplied.
-7. Use total_runs for the total runs from a delivery.
-8. Describe extras only when extra_type is supplied.
-9. Distinguish batting_team from bowling_team correctly.
-10. Each commentary must be a concise sentence under 25 words.
-11. Keep the innings score and wickets consistent with the data.
-12. Do not describe future events.
+IMPORTANT RULES:
+- Use only the supplied delivery data.
+- Return exactly one item for each supplied sequence.
+- Never invent a shot, field placement, player reaction or match event.
+- Never invent a wicket or dismissal.
+- Mention a wicket only when is_wicket is true.
+- Mention dismissal details only when explicitly provided.
+- Use batting_team and bowling_team exactly as supplied.
+- Do not confuse the batting and bowling teams.
+- Do not calculate or announce the innings score.
+- Do not announce targets, required run rates or match results.
+- Do not predict what happens next.
+- Do not assume that an over has finished.
+- Describe extras only when extra_type is supplied.
+- Keep each sentence concise and under 25 words.
+- If the delivery has no distinctive event, describe it neutrally.
+- Do not use facts from other deliveries.
 
-Return valid JSON in exactly this structure:
+Return valid JSON in this exact structure:
 {{
   "commentaries": [
     {{
       "seq": 123,
-      "commentary_text": "Commentary sentence."
+      "commentary_text": "A concise factual sentence."
     }}
   ]
 }}
 
-Recorded delivery data:
+Delivery data:
 {json.dumps(contexts, ensure_ascii=False)}
 """
 
@@ -153,8 +164,9 @@ Recorded delivery data:
                     {
                         "role": "system",
                         "content": (
-                            "You are a factual live cricket commentator. "
-                            "Return only valid JSON. Never invent facts."
+                            "You are a factual cricket commentator. "
+                            "Never invent events or statistics. "
+                            "Return only valid JSON."
                         ),
                     },
                     {
@@ -175,7 +187,7 @@ Recorded delivery data:
             generated = result.get("commentaries")
 
             if not isinstance(generated, list):
-                raise ValueError("Groq returned an invalid commentary list.")
+                raise ValueError("Invalid commentary response.")
 
             expected_sequences = {
                 item["seq"] for item in contexts
@@ -184,8 +196,11 @@ Recorded delivery data:
             generated_by_seq = {}
 
             for item in generated:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid commentary item.")
+
                 seq = item.get("seq")
-                text = item.get("commentary_text")
+                commentary_text = item.get("commentary_text")
 
                 if seq not in expected_sequences:
                     raise ValueError(
@@ -197,34 +212,39 @@ Recorded delivery data:
                         f"Duplicate commentary sequence: {seq}"
                     )
 
-                if not isinstance(text, str) or not text.strip():
+                if not isinstance(commentary_text, str):
+                    raise ValueError(
+                        f"Invalid commentary for sequence: {seq}"
+                    )
+
+                commentary_text = commentary_text.strip()
+
+                if not commentary_text:
                     raise ValueError(
                         f"Empty commentary for sequence: {seq}"
                     )
 
-                generated_by_seq[seq] = text.strip()
+                if len(commentary_text.split()) > 25:
+                    raise ValueError(
+                        f"Commentary exceeds 25 words for sequence: {seq}"
+                    )
+
+                generated_by_seq[seq] = commentary_text
 
             if set(generated_by_seq) != expected_sequences:
                 raise ValueError(
-                    "Groq did not generate commentary for every delivery."
+                    "Commentary is missing one or more sequences."
                 )
 
             events = []
 
-            for ball in balls:
-                if ball.seq not in generated_by_seq:
-                    continue
-
-                existing = db.execute(
-                    select(Commentary).where(
-                        Commentary.ball_id == ball.id
-                    )
-                ).scalar_one_or_none()
-
-                if existing is not None:
-                    continue
-
+            for ball in pending_balls:
                 innings = db.get(Innings, ball.innings_id)
+
+                if innings is None:
+                    raise ValueError(
+                        f"Innings not found for ball {ball.id}"
+                    )
 
                 commentary = Commentary(
                     ball_id=ball.id,
@@ -253,8 +273,10 @@ Recorded delivery data:
             db.commit()
 
             logger.info(
-                "Saved %s AI commentary records for sequences %s",
+                "Saved %s AI commentary records for match %s, "
+                "sequences %s",
                 len(events),
+                match_id,
                 sequences,
             )
 
@@ -262,56 +284,156 @@ Recorded delivery data:
 
         except Exception:
             db.rollback()
+
             logger.exception(
-                "Groq batch commentary generation failed: "
-                "match=%s sequences=%s",
+                "Commentary generation failed: match=%s sequences=%s",
                 match_id,
                 sequences,
             )
+
             return None
 
 
-async def run_commentary_worker(match_id: str = "demo"):
+def get_initial_commentary_cursor(match_id: str) -> int:
     """
-    Process new deliveries in batches.
-    The live ball feed is independent of this worker.
+    Start after the latest existing commentary.
+
+    If no commentary exists, skip the historical ball backlog
+    and start with new live deliveries.
     """
 
-    if client is None:
-        logger.error("Commentary worker cannot start: Groq key missing.")
-        return
-
-    # Skip the historical backlog. Start with new deliveries only.
     with SessionLocal() as db:
-        last_processed_seq = db.scalar(
+        latest_commentary_seq = db.scalar(
+            select(func.max(Ball.seq))
+            .join(
+                Commentary,
+                Commentary.ball_id == Ball.id,
+            )
+            .where(Ball.match_id == match_id)
+        )
+
+        if latest_commentary_seq is not None:
+            return latest_commentary_seq
+
+        latest_ball_seq = db.scalar(
             select(func.max(Ball.seq)).where(
                 Ball.match_id == match_id
             )
-        ) or 0
+        )
+
+        return latest_ball_seq or 0
+
+
+def get_pending_sequences(
+    match_id: str,
+    last_processed_seq: int,
+) -> list[int]:
+    """Find the next deliveries that do not yet have commentary."""
+
+    with SessionLocal() as db:
+        sequences = db.scalars(
+            select(Ball.seq)
+            .outerjoin(
+                Commentary,
+                Commentary.ball_id == Ball.id,
+            )
+            .where(
+                Ball.match_id == match_id,
+                Ball.seq > last_processed_seq,
+                Commentary.id.is_(None),
+            )
+            .order_by(Ball.seq)
+            .limit(BATCH_SIZE)
+        ).all()
+
+        return list(sequences)
+
+
+def get_match_status(match_id: str) -> str | None:
+    """Return the current match status from the database."""
+
+    with SessionLocal() as db:
+        return db.scalar(
+            select(Match.status).where(Match.id == match_id)
+        )
+
+
+async def run_commentary_worker(match_id: str):
+    """
+    Generate commentary for one match.
+
+    Continue processing pending deliveries after match completion.
+    Stop only when the completed match has no pending commentary.
+    """
+
+    if client is None:
+        logger.error(
+            "Commentary worker cannot start for match %s: "
+            "Groq API key missing.",
+            match_id,
+        )
+        return
+
+    match_status = get_match_status(match_id)
+
+    if match_status is None:
+        logger.error(
+            "Commentary worker cannot start: match %s not found.",
+            match_id,
+        )
+        return
+
+    last_processed_seq = get_initial_commentary_cursor(match_id)
 
     logger.info(
-        "Commentary worker started for %s at sequence %s",
+        "Commentary worker started: match=%s starting_after_seq=%s",
         match_id,
         last_processed_seq,
     )
 
+    pending_since = None
+
     while True:
         try:
-            with SessionLocal() as db:
-                balls = db.scalars(
-                    select(Ball)
-                    .where(
-                        Ball.match_id == match_id,
-                        Ball.seq > last_processed_seq,
+            match_status = get_match_status(match_id)
+
+            if match_status is None:
+                logger.error(
+                    "Match %s no longer exists. Stopping commentary worker.",
+                    match_id,
+                )
+                break
+
+            sequences = get_pending_sequences(
+                match_id,
+                last_processed_seq,
+            )
+
+            if not sequences:
+                pending_since = None
+
+                if match_status == "completed":
+                    logger.info(
+                        "Commentary queue drained. "
+                        "Stopping worker for completed match %s.",
+                        match_id,
                     )
-                    .order_by(Ball.seq)
-                    .limit(BATCH_SIZE)
-                ).all()
+                    break
 
-                sequences = [ball.seq for ball in balls]
+                await asyncio.sleep(WORKER_POLL_INTERVAL)
+                continue
 
-            # Wait until a complete batch is available.
-            if len(sequences) < BATCH_SIZE:
+            if pending_since is None:
+                pending_since = time.monotonic()
+
+            batch_ready = len(sequences) >= BATCH_SIZE
+
+            partial_batch_ready = (
+                time.monotonic() - pending_since
+                >= PARTIAL_BATCH_WAIT
+            )
+
+            if not batch_ready and not partial_batch_ready:
                 await asyncio.sleep(WORKER_POLL_INTERVAL)
                 continue
 
@@ -321,21 +443,31 @@ async def run_commentary_worker(match_id: str = "demo"):
                 sequences,
             )
 
-            # Keep the same batch pending if generation fails.
             if events is None:
                 await asyncio.sleep(RETRY_INTERVAL)
                 continue
 
-            # Broadcast only after successful database persistence.
             for event in events:
                 await manager.broadcast(match_id, event)
 
             last_processed_seq = sequences[-1]
+            pending_since = None
 
         except asyncio.CancelledError:
-            logger.info("Commentary worker stopped.")
+            logger.info(
+                "Commentary worker stopped for match %s.",
+                match_id,
+            )
             raise
 
         except Exception:
-            logger.exception("Unexpected commentary worker error.")
+            logger.exception(
+                "Unexpected commentary worker error: match=%s",
+                match_id,
+            )
             await asyncio.sleep(RETRY_INTERVAL)
+
+    logger.info(
+        "Commentary worker finished for match %s.",
+        match_id,
+    )

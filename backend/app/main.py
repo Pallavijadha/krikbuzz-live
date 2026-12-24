@@ -8,7 +8,6 @@ from app.core.config import settings
 from app.api.routes import (
     health,
     auth,
-    auth_test,
     matches,
     balls,
     websocket,
@@ -16,61 +15,59 @@ from app.api.routes import (
     chat,
     ask,
 )
-from app.services.simulator import run_demo_simulator
-from app.services.commentary import run_commentary_worker
 from app.services.websocket_manager import manager
+from app.services.simulator import run_match_simulator
+from app.services.commentary import run_commentary_worker
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start Redis Pub/Sub.
+    worker_tasks = []
+
+    # Start Redis Pub/Sub first.
     await manager.start()
-
-    simulator_task = None
-    commentary_task = None
-
-    if settings.RUN_SIMULATOR:
-        # Start the demo cricket simulator.
-        simulator_task = asyncio.create_task(
-            run_demo_simulator()
-        )
-
-        # Start the independent AI commentary worker.
-        commentary_task = asyncio.create_task(
-            run_commentary_worker("demo")
-        )
-
-        print("Demo cricket simulator started.")
-        print("AI commentary worker started.")
-
-    else:
-        print("Demo cricket simulator disabled on this instance.")
-        print("AI commentary worker disabled on this instance.")
-
     print("Krikbuzz Redis Pub/Sub started.")
 
-    yield
+    # Start background workers only on the primary instance.
+    if settings.RUN_SIMULATOR:
+        match_id = settings.SIMULATOR_MATCH_ID
 
-    # Stop background tasks safely.
-    background_tasks = [
-        task
-        for task in (simulator_task, commentary_task)
-        if task is not None
-    ]
+        simulator_task = asyncio.create_task(
+            run_match_simulator(match_id),
+            name=f"simulator-{match_id}",
+        )
 
-    for task in background_tasks:
-        task.cancel()
+        commentary_task = asyncio.create_task(
+            run_commentary_worker(match_id),
+            name=f"commentary-{match_id}",
+        )
 
-    for task in background_tasks:
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        worker_tasks.extend([
+            simulator_task,
+            commentary_task,
+        ])
 
-    # Close Redis connections.
-    await manager.stop()
+        print(f"Simulator started for match: {match_id}")
+        print(f"Commentary worker started for match: {match_id}")
 
-    print("Krikbuzz application stopped.")
+    try:
+        yield
+
+    finally:
+        # Stop background workers cleanly.
+        for task in worker_tasks:
+            task.cancel()
+
+        if worker_tasks:
+            await asyncio.gather(
+                *worker_tasks,
+                return_exceptions=True,
+            )
+
+        # Close Redis connections after workers stop.
+        await manager.stop()
+
+        print("Krikbuzz application stopped.")
 
 
 app = FastAPI(
@@ -91,13 +88,6 @@ app.include_router(
     auth.router,
     prefix="/api/auth",
     tags=["Authentication"],
-)
-
-# Temporary authentication testing APIs
-app.include_router(
-    auth_test.router,
-    prefix="/api/auth",
-    tags=["Authentication Testing"],
 )
 
 # Match APIs

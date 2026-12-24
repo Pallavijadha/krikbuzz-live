@@ -113,10 +113,9 @@ def complete_innings(
     innings: Innings,
 ) -> Innings | None:
     """
-    Complete the current innings and create the next innings.
-
-    Demo innings alternate between team_a and team_b.
-    Innings numbers increase continuously.
+    Complete an innings.
+    Start the second innings after the first.
+    Mark the match completed after the second innings.
     """
 
     if match.id != innings.match_id:
@@ -132,13 +131,10 @@ def complete_innings(
         return None
 
     # Settle predictions for the final partial over.
-    # A fully completed over is already scored by record_ball().
     remaining_legal_balls = innings.legal_balls % 6
 
     if remaining_legal_balls > 0:
-        final_over_number = (
-            innings.legal_balls // 6
-        ) + 1
+        final_over_number = innings.legal_balls // 6 + 1
 
         score_completed_over(
             db=db,
@@ -149,24 +145,22 @@ def complete_innings(
             allow_partial=True,
         )
 
+    innings.status = "completed"
     db.flush()
 
-    innings.status = "completed"
+    # A normal demo match has only two innings.
+    if innings.innings_number >= 2:
+        match.status = "completed"
+        match.current_innings_id = None
 
-    next_innings_number = innings.innings_number + 1
+        return None
 
-    if next_innings_number % 2 == 1:
-        batting_team = match.team_a
-        bowling_team = match.team_b
-    else:
-        batting_team = match.team_b
-        bowling_team = match.team_a
-
+    # Start the second innings.
     next_innings = Innings(
         match_id=match.id,
-        innings_number=next_innings_number,
-        batting_team=batting_team,
-        bowling_team=bowling_team,
+        innings_number=2,
+        batting_team=match.team_b,
+        bowling_team=match.team_a,
         total_runs=0,
         total_wickets=0,
         legal_balls=0,
@@ -178,7 +172,7 @@ def complete_innings(
 
     match.current_innings_id = next_innings.id
 
-    # Reset scoreboard fields for the new innings.
+    # Reset current innings scoreboard fields.
     match.total_runs = 0
     match.total_wickets = 0
     match.legal_balls = 0

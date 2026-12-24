@@ -22,8 +22,9 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-20b"
 
-    # Run the demo simulator only on the primary instance.
+    # Demo simulator configuration
     RUN_SIMULATOR: bool = True
+    SIMULATOR_MATCH_ID: str = "demo"
 
     model_config = SettingsConfigDict(
         env_file=".env",
