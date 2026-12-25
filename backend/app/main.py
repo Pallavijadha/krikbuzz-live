@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.api.routes import (
@@ -14,6 +15,7 @@ from app.api.routes import (
     predictions,
     chat,
     ask,
+    admin,
 )
 from app.services.websocket_manager import manager
 from app.services.simulator import run_match_simulator
@@ -24,11 +26,9 @@ from app.services.commentary import run_commentary_worker
 async def lifespan(app: FastAPI):
     worker_tasks = []
 
-    # Start Redis Pub/Sub first.
     await manager.start()
     print("Krikbuzz Redis Pub/Sub started.")
 
-    # Start background workers only on the primary instance.
     if settings.RUN_SIMULATOR:
         match_id = settings.SIMULATOR_MATCH_ID
 
@@ -54,7 +54,6 @@ async def lifespan(app: FastAPI):
         yield
 
     finally:
-        # Stop background workers cleanly.
         for task in worker_tasks:
             task.cancel()
 
@@ -64,9 +63,7 @@ async def lifespan(app: FastAPI):
                 return_exceptions=True,
             )
 
-        # Close Redis connections after workers stop.
         await manager.stop()
-
         print("Krikbuzz application stopped.")
 
 
@@ -76,59 +73,64 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-
-# Health API
-app.include_router(
-    health.router,
-    prefix="/api",
+# Allow the local Next.js frontend to access the backend.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-# Authentication APIs
+
+app.include_router(health.router, prefix="/api")
+
 app.include_router(
     auth.router,
     prefix="/api/auth",
     tags=["Authentication"],
 )
 
-# Match APIs
 app.include_router(
     matches.router,
     prefix="/api/matches",
     tags=["Matches"],
 )
 
-# Ball APIs
 app.include_router(
     balls.router,
     prefix="/api/matches",
     tags=["Balls"],
 )
 
-# Prediction APIs
 app.include_router(
     predictions.router,
     prefix="/api/matches",
     tags=["Predictions"],
 )
 
-# Chat APIs
 app.include_router(
     chat.router,
     prefix="/api/matches",
     tags=["Chat"],
 )
 
-# Ask the Match API
 app.include_router(
     ask.router,
     prefix="/api/matches",
     tags=["Ask the Match"],
 )
 
-# WebSocket
 app.include_router(
-    websocket.router,
+    admin.router,
+    prefix="/api/admin",
+    tags=["Admin"],
 )
+
+app.include_router(websocket.router)
 
 
 @app.get("/")

@@ -4,7 +4,7 @@ import json
 import logging
 import time
 
-from groq import Groq
+from groq import Groq, RateLimitError
 from sqlalchemy import func, select
 
 from app.core.config import settings
@@ -22,6 +22,9 @@ BATCH_SIZE = 3
 WORKER_POLL_INTERVAL = 1
 PARTIAL_BATCH_WAIT = 8
 RETRY_INTERVAL = 10
+
+# A daily quota exhaustion should not trigger repeated API requests.
+DAILY_QUOTA_PAUSE = 24 * 60 * 60
 
 client = (
     Groq(api_key=settings.GROQ_API_KEY)
@@ -282,6 +285,10 @@ Delivery data:
 
             return events
 
+        except RateLimitError:
+            db.rollback()
+            raise
+
         except Exception:
             db.rollback()
 
@@ -294,13 +301,26 @@ Delivery data:
             return None
 
 
-def get_initial_commentary_cursor(match_id: str) -> int:
-    """
-    Start after the latest existing commentary.
+def is_daily_quota_error(error: RateLimitError) -> bool:
+    """Identify daily request quota exhaustion from Groq's response."""
 
-    If no commentary exists, skip the historical ball backlog
-    and start with new live deliveries.
-    """
+    error_text = str(error).lower()
+
+    daily_indicators = (
+        "requests per day",
+        "daily limit",
+        "per day",
+        "rpd",
+    )
+
+    return any(
+        indicator in error_text
+        for indicator in daily_indicators
+    )
+
+
+def get_initial_commentary_cursor(match_id: str) -> int:
+    """Start after the latest existing commentary."""
 
     with SessionLocal() as db:
         latest_commentary_seq = db.scalar(
@@ -328,7 +348,7 @@ def get_pending_sequences(
     match_id: str,
     last_processed_seq: int,
 ) -> list[int]:
-    """Find the next deliveries that do not yet have commentary."""
+    """Find deliveries without commentary."""
 
     with SessionLocal() as db:
         sequences = db.scalars(
@@ -350,7 +370,7 @@ def get_pending_sequences(
 
 
 def get_match_status(match_id: str) -> str | None:
-    """Return the current match status from the database."""
+    """Return the current match status."""
 
     with SessionLocal() as db:
         return db.scalar(
@@ -359,18 +379,11 @@ def get_match_status(match_id: str) -> str | None:
 
 
 async def run_commentary_worker(match_id: str):
-    """
-    Generate commentary for one match.
-
-    Continue processing pending deliveries after match completion.
-    Stop only when the completed match has no pending commentary.
-    """
+    """Generate commentary while handling Groq quota exhaustion safely."""
 
     if client is None:
         logger.error(
-            "Commentary worker cannot start for match %s: "
-            "Groq API key missing.",
-            match_id,
+            "Commentary worker cannot start: Groq API key missing."
         )
         return
 
@@ -392,6 +405,7 @@ async def run_commentary_worker(match_id: str):
     )
 
     pending_since = None
+    quota_disabled = False
 
     while True:
         try:
@@ -414,12 +428,15 @@ async def run_commentary_worker(match_id: str):
 
                 if match_status == "completed":
                     logger.info(
-                        "Commentary queue drained. "
-                        "Stopping worker for completed match %s.",
+                        "Commentary queue drained for match %s.",
                         match_id,
                     )
                     break
 
+                await asyncio.sleep(WORKER_POLL_INTERVAL)
+                continue
+
+            if quota_disabled:
                 await asyncio.sleep(WORKER_POLL_INTERVAL)
                 continue
 
@@ -437,11 +454,33 @@ async def run_commentary_worker(match_id: str):
                 await asyncio.sleep(WORKER_POLL_INTERVAL)
                 continue
 
-            events = await asyncio.to_thread(
-                generate_commentary_batch,
-                match_id,
-                sequences,
-            )
+            try:
+                events = await asyncio.to_thread(
+                    generate_commentary_batch,
+                    match_id,
+                    sequences,
+                )
+
+            except RateLimitError as error:
+                if is_daily_quota_error(error):
+                    quota_disabled = True
+
+                    logger.error(
+                        "Groq daily quota exhausted for match %s. "
+                        "AI commentary paused for this worker process. "
+                        "Live scoring and WebSockets will continue. "
+                        "Restart the backend after quota reset to retry.",
+                        match_id,
+                    )
+                else:
+                    logger.warning(
+                        "Groq temporary rate limit for match %s. "
+                        "Retrying after cooldown.",
+                        match_id,
+                    )
+                    await asyncio.sleep(RETRY_INTERVAL)
+
+                continue
 
             if events is None:
                 await asyncio.sleep(RETRY_INTERVAL)

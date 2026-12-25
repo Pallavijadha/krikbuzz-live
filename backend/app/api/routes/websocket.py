@@ -3,16 +3,19 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sqlalchemy import select
+from sqlalchemy import Integer, cast, func, select
 
 from app.db.session import SessionLocal
 from app.models.match import Match
+from app.models.innings import Innings
 from app.models.ball import Ball
 from app.services.websocket_manager import manager
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+REPLAY_BATCH_SIZE = 500
 
 
 async def get_match_exists(match_id: str) -> bool:
@@ -30,19 +33,71 @@ async def get_match_exists(match_id: str) -> bool:
 async def get_missed_balls(
     match_id: str,
     since: int,
-    limit: int = 500,
+    limit: int = REPLAY_BATCH_SIZE,
 ) -> list[dict]:
+
     def fetch():
         with SessionLocal() as db:
-            balls = db.execute(
-                select(Ball)
+
+            # Calculate cumulative innings statistics across ALL balls
+            # before applying the reconnect sequence filter.
+            cumulative_runs = func.sum(Ball.total_runs).over(
+                partition_by=Ball.innings_id,
+                order_by=Ball.seq,
+                rows=(None, 0),
+            )
+
+            cumulative_wickets = func.sum(
+                cast(Ball.is_wicket, Integer)
+            ).over(
+                partition_by=Ball.innings_id,
+                order_by=Ball.seq,
+                rows=(None, 0),
+            )
+
+            cumulative_legal_balls = func.sum(
+                cast(Ball.is_legal, Integer)
+            ).over(
+                partition_by=Ball.innings_id,
+                order_by=Ball.seq,
+                rows=(None, 0),
+            )
+
+            # Inner query: calculate historical totals for every ball.
+            history = (
+                select(
+                    Ball.id.label("ball_id"),
+                    Innings.innings_number.label("innings_number"),
+                    cumulative_runs.label("innings_score"),
+                    cumulative_wickets.label("innings_wickets"),
+                    cumulative_legal_balls.label(
+                        "innings_legal_balls"
+                    ),
+                )
+                .join(Innings, Ball.innings_id == Innings.id)
+                .where(Ball.match_id == match_id)
+                .subquery()
+            )
+
+            # Outer query: now filter by the reconnect sequence.
+            query = (
+                select(
+                    Ball,
+                    history.c.innings_number,
+                    history.c.innings_score,
+                    history.c.innings_wickets,
+                    history.c.innings_legal_balls,
+                )
+                .join(history, history.c.ball_id == Ball.id)
                 .where(
                     Ball.match_id == match_id,
                     Ball.seq > since,
                 )
                 .order_by(Ball.seq.asc())
                 .limit(limit)
-            ).scalars().all()
+            )
+
+            rows = db.execute(query).all()
 
             return [
                 {
@@ -50,6 +105,7 @@ async def get_missed_balls(
                     "match_id": ball.match_id,
                     "seq": ball.seq,
                     "innings_id": ball.innings_id,
+                    "innings_number": innings_number,
                     "over_number": ball.over_number,
                     "ball_number": ball.ball_number,
                     "striker": ball.striker,
@@ -63,8 +119,19 @@ async def get_missed_balls(
                     "is_wicket": ball.is_wicket,
                     "wicket_type": ball.wicket_type,
                     "dismissed_player": ball.dismissed_player,
+                    "innings_score": int(innings_score or 0),
+                    "innings_wickets": int(innings_wickets or 0),
+                    "innings_legal_balls": int(
+                        innings_legal_balls or 0
+                    ),
                 }
-                for ball in balls
+                for (
+                    ball,
+                    innings_number,
+                    innings_score,
+                    innings_wickets,
+                    innings_legal_balls,
+                ) in rows
             ]
 
     return await asyncio.to_thread(fetch)
@@ -86,7 +153,7 @@ async def match_websocket(
 
     await websocket.accept()
 
-    # Register before replay so new events are queued while replay runs.
+    # Register before replay so new events are queued during replay.
     queue = await manager.connect(matchId)
     last_seq = since
 
@@ -107,10 +174,10 @@ async def match_websocket(
                 await websocket.send_json(ball)
                 last_seq = seq
 
-            if len(missed_balls) < 500:
+            if len(missed_balls) < REPLAY_BATCH_SIZE:
                 break
 
-        # Continue with live events, recovering any sequence gaps.
+        # Continue with live events and recover sequence gaps.
         while True:
             event = await queue.get()
 
@@ -143,19 +210,25 @@ async def match_websocket(
                         await websocket.send_json(ball)
                         last_seq = missing_seq
 
-                    if len(missing) < 500:
+                    if len(missing) < REPLAY_BATCH_SIZE:
                         break
 
-            # Send the queued event only if it is the next sequence.
+            # Send queued event only when it is the next sequence.
             if seq == last_seq + 1:
                 await websocket.send_json(event)
                 last_seq = seq
 
     except WebSocketDisconnect:
-        logger.info("WebSocket disconnected: match=%s", matchId)
+        logger.info(
+            "WebSocket disconnected: match=%s",
+            matchId,
+        )
 
     except Exception:
-        logger.exception("WebSocket error: match=%s", matchId)
+        logger.exception(
+            "WebSocket error: match=%s",
+            matchId,
+        )
 
     finally:
         await manager.disconnect(matchId, queue)

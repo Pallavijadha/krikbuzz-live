@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 SIMULATOR_INTERVAL = 3
 
+# Serializes automatic and admin-triggered simulation
+# within this backend process.
+simulation_lock = asyncio.Lock()
+
 DELIVERY_OUTCOMES = [
     (0, 0, None, False),
     (1, 0, None, False),
@@ -65,21 +69,26 @@ def get_playing_players(db, match_id, team_name):
 
 
 def generate_delivery(db, match, innings) -> BallCreate:
-    """Generate a delivery using players from the database squads."""
+    """Generate a delivery while preserving batting and bowling continuity."""
 
     batting_players = get_playing_players(
-        db,
-        match.id,
-        innings.batting_team,
+        db, match.id, innings.batting_team
     )
-
     bowling_players = get_playing_players(
-        db,
-        match.id,
-        innings.bowling_team,
+        db, match.id, innings.bowling_team
     )
 
-    # Find players already dismissed in this innings.
+    if len(batting_players) < 2:
+        raise ValueError("At least two batting players are required.")
+
+    eligible_bowlers = [
+        p for p in bowling_players
+        if p.role in ("bowler", "all_rounder")
+    ]
+
+    if not eligible_bowlers:
+        raise ValueError("No eligible bowlers found.")
+
     dismissed_names = set(
         db.execute(
             select(Ball.dismissed_player).where(
@@ -90,46 +99,133 @@ def generate_delivery(db, match, innings) -> BallCreate:
         ).scalars().all()
     )
 
-    eligible_batters = [
-        player
-        for player in batting_players
-        if player.name not in dismissed_names
-        and player.role in ("batter", "wicketkeeper", "all_rounder")
+    available_batters = [
+        p for p in batting_players
+        if p.name not in dismissed_names
     ]
 
-    eligible_bowlers = [
-        player
-        for player in bowling_players
-        if player.role in ("bowler", "all_rounder")
-    ]
+    if len(available_batters) < 2:
+        raise ValueError("Not enough remaining batters.")
 
-    if len(eligible_batters) < 2:
-        raise ValueError(
-            f"Not enough eligible batters for {innings.batting_team}."
-        )
+    last_ball = db.execute(
+        select(Ball)
+        .where(Ball.innings_id == innings.id)
+        .order_by(Ball.seq.desc())
+        .limit(1)
+    ).scalar_one_or_none()
 
-    if not eligible_bowlers:
-        raise ValueError(
-            f"No eligible bowlers found for {innings.bowling_team}."
-        )
+    # Restore the current batting pair.
+    squad_names = {p.name for p in batting_players}
 
-    striker, non_striker = random.sample(eligible_batters, 2)
-    bowler = random.choice(eligible_bowlers)
+    if (
+        last_ball
+        and last_ball.striker in squad_names
+        and last_ball.non_striker in squad_names
+    ):
+        striker_name = last_ball.striker
+        non_striker_name = last_ball.non_striker
+
+        # Replace the dismissed batter.
+        if last_ball.is_wicket:
+            dismissed = last_ball.dismissed_player
+
+            replacement_candidates = [
+                p for p in available_batters
+                if p.name not in (striker_name, non_striker_name)
+            ]
+
+            if not replacement_candidates:
+                raise ValueError("No replacement batter available.")
+
+            replacement = random.choice(replacement_candidates).name
+
+            if dismissed == striker_name:
+                striker_name = replacement
+            elif dismissed == non_striker_name:
+                non_striker_name = replacement
+            else:
+                raise ValueError(
+                    "Dismissed batter does not match batting pair."
+                )
+
+        # Change strike for odd total runs.
+        if last_ball.total_runs % 2 == 1:
+            striker_name, non_striker_name = (
+                non_striker_name, striker_name
+            )
+
+        # Change strike at the end of a completed over.
+        if last_ball.is_legal and last_ball.ball_number == 6:
+            striker_name, non_striker_name = (
+                non_striker_name, striker_name
+            )
+
+    else:
+        # First delivery, or historical data has incompatible player names.
+        striker, non_striker = random.sample(available_batters, 2)
+        striker_name = striker.name
+        non_striker_name = non_striker.name
+
+    # Select the bowler for the current over.
+    current_over = innings.legal_balls // 6 + 1
+
+    bowling_squad_names = {p.name for p in bowling_players}
+
+    if (
+        last_ball
+        and last_ball.over_number == current_over
+        and last_ball.bowler in bowling_squad_names
+    ):
+        # Continue with the same bowler until the over is complete.
+        bowler_name = last_ball.bowler
+    else:
+        previous_bowler = last_ball.bowler if last_ball else None
+
+        # Count distinct overs bowled by each player.
+        bowler_over_rows = db.execute(
+            select(Ball.bowler, Ball.over_number)
+            .where(Ball.innings_id == innings.id)
+            .distinct()
+        ).all()
+
+        overs_by_bowler = {}
+
+        for name, over_number in bowler_over_rows:
+            overs_by_bowler.setdefault(name, set()).add(over_number)
+
+        available_bowlers = [
+            p for p in eligible_bowlers
+            if len(overs_by_bowler.get(p.name, set())) < 4
+            and p.name != previous_bowler
+        ]
+
+        if not available_bowlers:
+            available_bowlers = [
+                p for p in eligible_bowlers
+                if len(overs_by_bowler.get(p.name, set())) < 4
+            ]
+
+        if not available_bowlers:
+            raise ValueError(
+                "No eligible bowler available for this over."
+            )
+
+        bowler_name = random.choice(available_bowlers).name
 
     batter_runs, extra_runs, extra_type, is_wicket = random.choice(
         DELIVERY_OUTCOMES
     )
 
     return BallCreate(
-        striker=striker.name,
-        non_striker=non_striker.name,
-        bowler=bowler.name,
+        striker=striker_name,
+        non_striker=non_striker_name,
+        bowler=bowler_name,
         batter_runs=batter_runs,
         extra_runs=extra_runs,
         extra_type=extra_type,
         is_wicket=is_wicket,
         wicket_type="bowled" if is_wicket else None,
-        dismissed_player=striker.name if is_wicket else None,
+        dismissed_player=striker_name if is_wicket else None,
     )
 
 
@@ -287,37 +383,61 @@ def simulate_one_delivery(match_id: str) -> dict | None:
             return None
 
 
+async def simulate_and_broadcast(match_id: str) -> dict | None:
+    """
+    Generate and broadcast one delivery safely.
+
+    Both automatic and admin-triggered simulation use this function.
+    """
+
+    async with simulation_lock:
+        result = await asyncio.to_thread(
+            simulate_one_delivery,
+            match_id,
+        )
+
+        if result and result.get("type") == "ball":
+            await manager.broadcast(
+                result["match_id"],
+                result,
+            )
+
+        return result
+
+
 async def run_match_simulator(match_id: str):
-    """Run the simulator for one specific match."""
+    """Run the simulator on a fixed three-second schedule."""
 
     logger.info(
         "Krikbuzz simulator started for match %s.",
         match_id,
     )
 
+    loop = asyncio.get_running_loop()
+    next_delivery_at = loop.time()
+
     while True:
         try:
-            result = await asyncio.to_thread(
-                simulate_one_delivery,
-                match_id,
-            )
+            result = await simulate_and_broadcast(match_id)
 
             if result is None:
-                await asyncio.sleep(SIMULATOR_INTERVAL)
-                continue
+                logger.warning(
+                    "No delivery generated for %s. Retrying.",
+                    match_id,
+                )
 
-            if result["event"] == "match_completed":
-                logger.info(
-                    "Match %s has completed.",
+            elif result["event"] == "match_completed":
+                logger.error(
+                    "Match %s unexpectedly completed. "
+                    "Check its database status.",
                     match_id,
                 )
                 break
 
-            if result["event"] == "innings_completed":
+            elif result["event"] == "innings_completed":
                 logger.info(
-                    "Match %s: Innings %s completed: %s. "
+                    "Innings %s completed: %s. "
                     "Next innings: %s vs %s.",
-                    match_id,
                     result["completed_innings_number"],
                     result["completed_score"],
                     result["next_batting_team"],
@@ -325,14 +445,8 @@ async def run_match_simulator(match_id: str):
                 )
 
             elif result["event"] == "ball":
-                # Broadcast only after the transaction commits.
-                await manager.broadcast(
-                    result["match_id"],
-                    result,
-                )
-
                 logger.info(
-                    "Match %s: Ball broadcast: innings=%s "
+                    "Ball broadcast: match=%s innings=%s "
                     "seq=%s score=%s/%s",
                     match_id,
                     result["innings_number"],
@@ -343,18 +457,9 @@ async def run_match_simulator(match_id: str):
 
                 if result["next_innings_id"]:
                     logger.info(
-                        "Match %s: Next innings started. ID: %s",
-                        match_id,
+                        "Next innings started: %s",
                         result["next_innings_id"],
                     )
-
-                if result["match_completed"]:
-                    logger.info(
-                        "Match %s: Final delivery broadcast. "
-                        "Match completed.",
-                        match_id,
-                    )
-                    break
 
         except asyncio.CancelledError:
             logger.info(
@@ -369,4 +474,13 @@ async def run_match_simulator(match_id: str):
                 match_id,
             )
 
-        await asyncio.sleep(SIMULATOR_INTERVAL)
+        # Maintain a fixed three-second delivery schedule.
+        next_delivery_at += SIMULATOR_INTERVAL
+
+        delay = next_delivery_at - loop.time()
+
+        if delay > 0:
+            await asyncio.sleep(delay)
+        else:
+            # Processing exceeded the target interval.
+            next_delivery_at = loop.time()
