@@ -279,3 +279,54 @@
   .sequence { display: none; }
   .footer { gap: 10px; flex-direction: column; }
 }
+
+/* AI commentary feed */
+.aiHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.aiLiveTag {
+  padding: 5px 8px;
+  color: var(--green);
+  background: rgba(33,214,155,.1);
+  border: 1px solid rgba(33,214,155,.25);
+  border-radius: 5px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1px;
+}
+
+.commentaryList {
+  display: flex;
+  flex-direction: column;
+  max-height: 390px;
+  overflow-y: auto;
+  margin-top: 15px;
+  padding-right: 5px;
+}
+
+.commentaryItem {
+  padding: 13px 0;
+  border-bottom: 1px solid rgba(255,255,255,.08);
+}
+
+.commentaryMeta {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--green);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .5px;
+}
+
+.commentaryText {
+  margin: 8px 0 0;
+  color: #d6e0e9;
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}

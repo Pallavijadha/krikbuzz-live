@@ -3,9 +3,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { getToken, getUser, logout } from "@/lib/auth";
+import { getToken, getUser, logout, authenticatedFetch } from "@/lib/auth";
 import styles from "../page.module.css";
 import PredictionPanel from "./PredictionPanel";
+import ChatPanel, { type ChatMessage } from "./ChatPanel";
 
 const MATCH_ID = "demo";
 const API_URL = (
@@ -19,6 +20,7 @@ type Innings = {
     innings_number: number;
     batting_team: string;
     bowling_team: string;
+    prediction_target_over: number | null;
     total_runs: number;
     total_wickets: number;
     legal_balls: number;
@@ -63,6 +65,18 @@ type Ball = {
     dismissed_player: string | null;
 };
 
+type Commentary = {
+    id: number;
+    match_id: string;
+    ball_id: number;
+    seq: number;
+    innings_number: number;
+    over_number: number;
+    ball_number: number;
+    commentary_text: string;
+    ai_provider: string;
+    created_at: string;
+};
 function deliveryLabel(ball: Ball) {
     if (ball.is_wicket) return "W";
     if (ball.extra_type === "wide") return `${ball.total_runs}wd`;
@@ -92,6 +106,8 @@ export default function Home() {
 
     const [match, setMatch] = useState<Match | null>(null);
     const [balls, setBalls] = useState<Ball[]>([]);
+    const [liveChatMessages, setLiveChatMessages] = useState<ChatMessage[]>([]);
+    const [commentaries, setCommentaries] = useState<Commentary[]>([]);
     const [connection, setConnection] = useState<
         "connecting" | "live" | "offline"
     >("connecting");
@@ -126,103 +142,264 @@ export default function Home() {
         setAuthChecking(false);
     }, [router]);
 
-    // Prevent simultaneous REST requests.
-    const refreshMatch = useCallback(async () => {
-        if (!mounted.current) return;
+    // Load previously generated AI commentary.
+    useEffect(() => {
+        if (authChecking) return;
 
-        if (refreshInFlight.current) {
-            refreshQueued.current = true;
-            return;
-        }
+        let cancelled = false;
 
-        refreshInFlight.current = true;
-
-        try {
-            const [matchResponse, ballsResponse] = await Promise.all([
-                fetch(`${API_URL}/api/matches/${MATCH_ID}`, {
-                    cache: "no-store",
-                }),
-                fetch(
-                    `${API_URL}/api/matches/${MATCH_ID}/balls?since=${lastSeq.current}`,
-                    { cache: "no-store" }
-                ),
-            ]);
-
-            if (!matchResponse.ok) {
-                throw new Error(`Match API returned ${matchResponse.status}`);
-            }
-
-            if (!ballsResponse.ok) {
-                throw new Error(`Ball feed API returned ${ballsResponse.status}`);
-            }
-
-            const matchData: Match = await matchResponse.json();
-            const ballsData = await ballsResponse.json();
-
-            const incoming: Ball[] = Array.isArray(ballsData)
-                ? ballsData
-                : ballsData.balls || [];
-
-            if (!mounted.current) return;
-
-            setMatch(matchData);
-
-            if (incoming.length > 0) {
-                const validBalls = incoming.filter(
-                    (ball) =>
-                        Number.isInteger(ball.seq) && ball.seq > 0
+        const loadCommentary = async () => {
+            try {
+                const response = await authenticatedFetch(
+                    `/api/matches/${MATCH_ID}/commentary?limit=40`
                 );
 
-                if (validBalls.length > 0) {
-                    setBalls((previous) => {
+                if (!response.ok) {
+                    throw new Error(
+                        `Commentary history returned ${response.status}`
+                    );
+                }
+
+                const data: Commentary[] = await response.json();
+
+                if (!cancelled && Array.isArray(data)) {
+                    setCommentaries((previous) => {
                         const merged = new Map(
-                            previous.map((ball) => [ball.seq, ball])
+                            previous.map((item) => [item.id, item])
                         );
 
-                        validBalls.forEach((ball) => {
-                            merged.set(ball.seq, ball);
-                        });
+                        data.forEach((item) => merged.set(item.id, item));
 
                         return Array.from(merged.values())
                             .sort((a, b) => a.seq - b.seq)
                             .slice(-40);
                     });
-
-                    lastSeq.current = Math.max(
-                        lastSeq.current,
-                        ...validBalls.map((ball) => ball.seq)
-                    );
                 }
+            } catch (error) {
+                console.error("Unable to load AI commentary:", error);
             }
+        };
 
-            setError("");
-        } catch (err) {
-            if (mounted.current) {
-                setError(
-                    err instanceof Error
-                        ? err.message
-                        : "Unable to load match data."
+        void loadCommentary();
+
+        return () => {
+            cancelled = true;
+        };
+    }, [authChecking]);
+    // Prevent simultaneous REST requests.
+    // const refreshMatch = useCallback(async () => {
+    //     if (!mounted.current) return;
+
+    //     if (refreshInFlight.current) {
+    //         refreshQueued.current = true;
+    //         return;
+    //     }
+
+    //     refreshInFlight.current = true;
+
+    //     try {
+    //         const [matchResponse, ballsResponse] = await Promise.all([
+    //             fetch(`${API_URL}/api/matches/${MATCH_ID}`, {
+    //                 cache: "no-store",
+    //             }),
+    //             fetch(
+    //                 `${API_URL}/api/matches/${MATCH_ID}/balls?since=${lastSeq.current}`,
+    //                 { cache: "no-store" }
+    //             ),
+    //         ]);
+
+    //         if (!matchResponse.ok) {
+    //             throw new Error(`Match API returned ${matchResponse.status}`);
+    //         }
+
+    //         if (!ballsResponse.ok) {
+    //             throw new Error(`Ball feed API returned ${ballsResponse.status}`);
+    //         }
+
+    //         const matchData: Match = await matchResponse.json();
+    //         const ballsData = await ballsResponse.json();
+
+    //         const incoming: Ball[] = Array.isArray(ballsData)
+    //             ? ballsData
+    //             : ballsData.balls || [];
+
+    //         if (!mounted.current) return;
+
+    //         setMatch(matchData);
+
+    //         if (incoming.length > 0) {
+    //             const validBalls = incoming.filter(
+    //                 (ball) =>
+    //                     Number.isInteger(ball.seq) && ball.seq > 0
+    //             );
+
+    //             if (validBalls.length > 0) {
+    //                 setBalls((previous) => {
+    //                     const merged = new Map(
+    //                         previous.map((ball) => [ball.seq, ball])
+    //                     );
+
+    //                     validBalls.forEach((ball) => {
+    //                         merged.set(ball.seq, ball);
+    //                     });
+
+    //                     return Array.from(merged.values())
+    //                         .sort((a, b) => a.seq - b.seq)
+    //                         .slice(-40);
+    //                 });
+
+    //                 lastSeq.current = Math.max(
+    //                     lastSeq.current,
+    //                     ...validBalls.map((ball) => ball.seq)
+    //                 );
+    //             }
+    //         }
+
+    //         setError("");
+    //     } catch (err) {
+    //         if (mounted.current) {
+    //             setError(
+    //                 err instanceof Error
+    //                     ? err.message
+    //                     : "Unable to load match data."
+    //             );
+    //         }
+    //     } finally {
+    //         refreshInFlight.current = false;
+
+    //         if (mounted.current) {
+    //             setLoading(false);
+    //         }
+
+    //         // Run at most one additional refresh for queued events.
+    //         if (refreshQueued.current) {
+    //             refreshQueued.current = false;
+
+    //             if (mounted.current) {
+    //                 queueMicrotask(() => {
+    //                     void refreshMatch();
+    //                 });
+    //             }
+    //         }
+    //     }
+    // }, []);
+
+const refreshMatch = useCallback(async () => {
+    if (!mounted.current) return;
+
+    if (refreshInFlight.current) {
+        refreshQueued.current = true;
+        return;
+    }
+
+    refreshInFlight.current = true;
+
+    try {
+        const matchResponse = await fetch(
+            `${API_URL}/api/matches/${MATCH_ID}`,
+            { cache: "no-store" }
+        );
+
+        if (!matchResponse.ok) {
+            throw new Error(`Match API returned ${matchResponse.status}`);
+        }
+
+        const matchData: Match = await matchResponse.json();
+
+        // Recover every missed ball in batches.
+        const incoming: Ball[] = [];
+        let cursor = lastSeq.current;
+        const batchSize = 500;
+
+        while (true) {
+            const ballsResponse = await fetch(
+                `${API_URL}/api/matches/${MATCH_ID}/balls?since=${cursor}&limit=${batchSize}`,
+                { cache: "no-store" }
+            );
+
+            if (!ballsResponse.ok) {
+                throw new Error(
+                    `Ball feed API returned ${ballsResponse.status}`
                 );
             }
-        } finally {
-            refreshInFlight.current = false;
+
+            const ballsData = await ballsResponse.json();
+
+            const page: Ball[] = Array.isArray(ballsData)
+                ? ballsData
+                : ballsData.balls || [];
+
+            const validPage = page
+                .filter(
+                    (ball) =>
+                        Number.isInteger(ball.seq) &&
+                        ball.seq > cursor
+                )
+                .sort((a, b) => a.seq - b.seq);
+
+            // Stop if the server returned no new sequence numbers.
+            if (validPage.length === 0) break;
+
+            incoming.push(...validPage);
+
+            cursor = validPage[validPage.length - 1].seq;
+
+            if (page.length < batchSize) break;
+        }
+
+        if (!mounted.current) return;
+
+        setMatch(matchData);
+
+        if (incoming.length > 0) {
+            setBalls((previous) => {
+                const merged = new Map(
+                    previous.map((ball) => [ball.seq, ball])
+                );
+
+                incoming.forEach((ball) => {
+                    merged.set(ball.seq, ball);
+                });
+
+                return Array.from(merged.values())
+                    .sort((a, b) => a.seq - b.seq)
+                    .slice(-40);
+            });
+
+            lastSeq.current = Math.max(
+                lastSeq.current,
+                ...incoming.map((ball) => ball.seq)
+            );
+        }
+
+        setError("");
+    } catch (err) {
+        if (mounted.current) {
+            setError(
+                err instanceof Error
+                    ? err.message
+                    : "Unable to load match data."
+            );
+        }
+    } finally {
+        refreshInFlight.current = false;
+
+        if (mounted.current) {
+            setLoading(false);
+        }
+
+        if (refreshQueued.current) {
+            refreshQueued.current = false;
 
             if (mounted.current) {
-                setLoading(false);
-            }
-
-            // Run at most one additional refresh for queued events.
-            if (refreshQueued.current) {
-                refreshQueued.current = false;
-
-                if (mounted.current) {
-                    queueMicrotask(() => {
-                        void refreshMatch();
-                    });
-                }
+                queueMicrotask(() => {
+                    void refreshMatch();
+                });
             }
         }
-    }, []);
+    }
+}, []);
+
 
     // Start live feed only after authentication succeeds.
     useEffect(() => {
@@ -283,6 +460,72 @@ export default function Home() {
                                 void refreshMatch();
                             }
                         }, 250);
+                    } else if (
+                        message.type === "commentary" &&
+                        message.match_id === MATCH_ID &&
+                        Number.isInteger(message.id) &&
+                        Number.isInteger(message.ball_id) &&
+                        Number.isInteger(message.seq) &&
+                        Number.isInteger(message.innings_number) &&
+                        Number.isInteger(message.over_number) &&
+                        Number.isInteger(message.ball_number) &&
+                        typeof message.commentary_text === "string" &&
+                        typeof message.created_at === "string"
+                    ) {
+                        const commentary: Commentary = {
+                            id: message.id,
+                            match_id: message.match_id,
+                            ball_id: message.ball_id,
+                            seq: message.seq,
+                            innings_number: message.innings_number,
+                            over_number: message.over_number,
+                            ball_number: message.ball_number,
+                            commentary_text: message.commentary_text,
+                            ai_provider:
+                                typeof message.ai_provider === "string"
+                                    ? message.ai_provider
+                                    : "AI",
+                            created_at: message.created_at,
+                        };
+
+                        setCommentaries((previous) => {
+                            const merged = new Map(
+                                previous.map((item) => [item.id, item])
+                            );
+
+                            merged.set(commentary.id, commentary);
+
+                            return Array.from(merged.values())
+                                .sort((a, b) => a.seq - b.seq)
+                                .slice(-40);
+                        });
+                    } else if (
+                        message.type === "chat" &&
+                        message.match_id === MATCH_ID &&
+                        Number.isInteger(message.id) &&
+                        Number.isInteger(message.user_id) &&
+                        typeof message.text === "string" &&
+                        typeof message.created_at === "string"
+                    ) {
+                        const chatMessage: ChatMessage = {
+                            id: message.id,
+                            user_id: message.user_id,
+                            match_id: message.match_id,
+                            text: message.text,
+                            created_at: message.created_at,
+                            user_name:
+                                typeof message.user_name === "string"
+                                    ? message.user_name
+                                    : undefined,
+                        };
+
+                        setLiveChatMessages((previous) => {
+                            const withoutDuplicate = previous.filter(
+                                (item) => item.id !== chatMessage.id
+                            );
+
+                            return [...withoutDuplicate, chatMessage].slice(-100);
+                        });
                     }
                 } catch {
                     // Ignore malformed WebSocket messages.
@@ -381,6 +624,7 @@ export default function Home() {
                         Live Match
                     </a>
                     <a href="#commentary">Commentary</a>
+                    <a href="#chat">Chat</a>
                     <a href="#match-info">Match Info</a>
                 </nav>
 
@@ -458,7 +702,7 @@ export default function Home() {
 
                         <div className={styles.score}>
                             <div className={styles.scoreValue}>
-                                {loading ? "—" : score}
+                                {loading ? "â€”" : score}
                             </div>
 
                             <div className={styles.scoreOvers}>
@@ -506,7 +750,7 @@ export default function Home() {
 
                         <div className={styles.stat}>
                             <span className={styles.statLabel}>INNINGS</span>
-                            <strong>{innings?.innings_number ?? "—"}</strong>
+                            <strong>{innings?.innings_number ?? "â€”"}</strong>
                         </div>
 
                         <div className={styles.stat}>
@@ -514,7 +758,7 @@ export default function Home() {
                             <strong>
                                 {balls.length
                                     ? deliveryLabel(balls[balls.length - 1])
-                                    : "—"}
+                                    : "â€”"}
                             </strong>
                         </div>
                     </div>
@@ -534,12 +778,13 @@ export default function Home() {
                 <div className={styles.mainColumn}>
                     {innings && (
                         <PredictionPanel
+                            key={`${innings.id}:${innings.prediction_target_over}`}
                             matchId={MATCH_ID}
-                            inningsId={innings.id}
                             inningsNumber={innings.innings_number}
                             legalBalls={innings.legal_balls}
                             inningsStatus={innings.status}
-                            balls={balls}
+                            targetOver={innings.prediction_target_over}
+                            refreshMatch={refreshMatch}
                         />
                     )}
                     <section className={styles.panel} id="commentary">
@@ -605,10 +850,10 @@ export default function Home() {
                                                         {ball.bowler || "Bowler"} to{" "}
                                                         {ball.striker || "Batter"}
                                                         {ball.extra_type
-                                                            ? ` · ${ball.extra_type.replace("_", " ")}`
+                                                            ? ` Â· ${ball.extra_type.replace("_", " ")}`
                                                             : ""}
                                                         {ball.wicket_type
-                                                            ? ` · ${ball.wicket_type}`
+                                                            ? ` Â· ${ball.wicket_type}`
                                                             : ""}
                                                     </span>
                                                 </div>
@@ -661,6 +906,11 @@ export default function Home() {
                 </div>
 
                 <aside className={styles.sideColumn}>
+                    <ChatPanel
+                        matchId={MATCH_ID}
+                        liveMessages={liveChatMessages}
+                    />
+
                     <section className={styles.panel}>
                         <div className={styles.panelHeader}>
                             <div>
@@ -670,7 +920,7 @@ export default function Home() {
                                 <h2>At a Glance</h2>
                             </div>
 
-                            <span className={styles.sparkle}>✦</span>
+                            <span className={styles.sparkle}>âœ¦</span>
                         </div>
 
                         <div className={styles.snapshotScore}>
@@ -703,20 +953,57 @@ export default function Home() {
                         </div>
                     </section>
 
-                    <section
+                                        <section
                         className={`${styles.panel} ${styles.aiPanel}`}
                     >
-                        <div className={styles.aiIcon}>✦</div>
+                        <div className={styles.aiIcon}>AI</div>
+
                         <div className={styles.sectionEyebrow}>
-                            POWERED BY AI
+                            GROQ AI COMMENTARY
                         </div>
-                        <h2>Match Intelligence</h2>
+
+                        <div className={styles.aiHeading}>
+                            <h2>Match Intelligence</h2>
+                            <span className={styles.aiLiveTag}>
+                                LIVE
+                            </span>
+                        </div>
+
                         <p>
-                            AI-powered commentary and match insights will appear
-                            here as the game unfolds.
+                            Ball-by-ball commentary generated from actual
+                            match events.
                         </p>
+
+                        <div className={styles.commentaryList}>
+                            {commentaries.length === 0 ? (
+                                <div className={styles.emptyState}>
+                                    Waiting for AI commentary...
+                                </div>
+                            ) : (
+                                [...commentaries].reverse().map((item) => (
+                                    <article
+                                        key={item.id}
+                                        className={styles.commentaryItem}
+                                    >
+                                        <div className={styles.commentaryMeta}>
+                                            <span>
+                                                Innings {item.innings_number}
+                                            </span>
+                                            <span>
+                                                Over {item.over_number}.{item.ball_number}
+                                            </span>
+                                        </div>
+
+                                        <p className={styles.commentaryText}>
+                                            {item.commentary_text}
+                                        </p>
+                                    </article>
+                                ))
+                            )}
+                        </div>
+
                         <div className={styles.aiComingSoon}>
-                            AI INSIGHTS MODULE
+                            AI-POWERED MATCH COVERAGE
                         </div>
                     </section>
 
@@ -745,7 +1032,7 @@ export default function Home() {
                                             : "Reconnecting..."}
                                 </strong>
 
-                                <small>WebSocket · Match {MATCH_ID}</small>
+                                <small>WebSocket Â· Match {MATCH_ID}</small>
                             </div>
                         </div>
 
@@ -769,3 +1056,6 @@ export default function Home() {
         </main>
     );
 }
+
+
+

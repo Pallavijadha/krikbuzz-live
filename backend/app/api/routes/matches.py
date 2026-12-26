@@ -1,11 +1,13 @@
-
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import and_, exists, select
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.models.match import Match
+from app.models.ball import Ball
 from app.models.innings import Innings
-from app.schemas.match import MatchResponse, InningsResponse
+from app.models.match import Match
+from app.schemas.match import InningsResponse, MatchResponse
+from app.services.prediction import DEMO_OVERS_LIMIT
 
 router = APIRouter()
 
@@ -23,7 +25,22 @@ def calculate_run_rate(total_runs: int, legal_balls: int) -> float:
     return round(total_runs / (legal_balls / 6), 2)
 
 
-def build_innings_response(innings: Innings) -> InningsResponse:
+def build_innings_response(
+    innings: Innings,
+    current_over_started: bool,
+) -> InningsResponse:
+    prediction_target_over = None
+
+    if (
+        innings.status == "in_progress"
+        and innings.legal_balls < DEMO_OVERS_LIMIT * 6
+    ):
+        current_over = innings.legal_balls // 6 + 1
+        target_over = current_over + int(current_over_started)
+
+        if target_over <= DEMO_OVERS_LIMIT:
+            prediction_target_over = target_over
+
     return InningsResponse(
         id=innings.id,
         innings_number=innings.innings_number,
@@ -38,24 +55,20 @@ def build_innings_response(innings: Innings) -> InningsResponse:
             innings.legal_balls,
         ),
         status=innings.status,
+        prediction_target_over=prediction_target_over,
     )
 
 
 def build_match_response(
     match: Match,
-    db: Session,
+    innings: Innings | None,
+    current_over_started: bool,
 ) -> MatchResponse:
-
-    current_innings = None
-
-    if match.current_innings_id is not None:
-        innings = db.query(Innings).filter(
-            Innings.id == match.current_innings_id,
-            Innings.match_id == match.id,
-        ).first()
-
-        if innings:
-            current_innings = build_innings_response(innings)
+    current_innings = (
+        build_innings_response(innings, current_over_started)
+        if innings
+        else None
+    )
 
     return MatchResponse(
         id=match.id,
@@ -77,6 +90,29 @@ def build_match_response(
     )
 
 
+def match_state_query():
+    current_over_started = exists().where(
+        Ball.match_id == Match.id,
+        Ball.innings_id == Innings.id,
+        Ball.over_number == (Innings.legal_balls // 6 + 1),
+    )
+
+    return (
+        select(
+            Match,
+            Innings,
+            current_over_started.label("current_over_started"),
+        )
+        .outerjoin(
+            Innings,
+            and_(
+                Innings.id == Match.current_innings_id,
+                Innings.match_id == Match.id,
+            ),
+        )
+    )
+
+
 @router.get(
     "",
     response_model=list[MatchResponse],
@@ -85,13 +121,13 @@ def build_match_response(
 def get_matches(db: Session = Depends(get_db)):
     """Return all available matches."""
 
-    matches = db.query(Match).order_by(
-        Match.created_at.desc()
+    rows = db.execute(
+        match_state_query().order_by(Match.created_at.desc())
     ).all()
 
     return [
-        build_match_response(match, db)
-        for match in matches
+        build_match_response(match, innings, current_over_started)
+        for match, innings, current_over_started in rows
     ]
 
 
@@ -106,14 +142,16 @@ def get_match(
 ):
     """Return details of one match."""
 
-    match = db.query(Match).filter(
-        Match.id == match_id
+    row = db.execute(
+        match_state_query().where(Match.id == match_id)
     ).first()
 
-    if not match:
+    if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Match not found.",
         )
 
-    return build_match_response(match, db)
+    match, innings, current_over_started = row
+
+    return build_match_response(match, innings, current_over_started)

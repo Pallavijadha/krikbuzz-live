@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     # Groq AI
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-20b"
+    GROQ_MODERATION_MODEL: str = "openai/gpt-oss-safeguard-20b"
 
     # Demo simulator configuration
     RUN_SIMULATOR: bool = True

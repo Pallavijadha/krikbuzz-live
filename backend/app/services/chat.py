@@ -1,16 +1,38 @@
 
+import asyncio
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.models.chat_message import ChatMessage
 from app.models.match import Match
 from app.models.user import User
-from app.services.moderation import moderate_chat_message
+from app.services.moderation import (
+    ModerationRateLimitError,
+    moderate_chat_message,
+)
 from app.services.websocket_manager import manager
+
+
+# Maximum 5 messages per user in each fixed 10-second window.
+CHAT_RATE_LIMIT = 5
+CHAT_RATE_WINDOW_SECONDS = 10
+
+# Atomic Redis script:
+# 1. Increment the user's message counter.
+# 2. Set expiry only when the counter is created.
+# This prevents concurrent requests from resetting the window.
+RATE_LIMIT_SCRIPT = """
+local count = redis.call('INCR', KEYS[1])
+
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+
+return count
+"""
 
 
 async def send_chat_message(
@@ -20,7 +42,10 @@ async def send_chat_message(
     user: User,
     message_text: str,
 ) -> ChatMessage:
-    # Verify that the match exists.
+
+    # --------------------------------------------------
+    # 1. Verify that the match exists.
+    # --------------------------------------------------
     match = db.get(Match, match_id)
 
     if match is None:
@@ -29,16 +54,20 @@ async def send_chat_message(
             detail="Match not found.",
         )
 
-    # Rate limit: 5 messages per user in 10 seconds.
+    # --------------------------------------------------
+    # 2. Rate limit: 5 messages per user per 10 seconds.
+    # --------------------------------------------------
     rate_limit_key = f"chat:rate:{user.id}"
 
     try:
-        async with redis.pipeline(transaction=True) as pipe:
-            pipe.incr(rate_limit_key)
-            pipe.expire(rate_limit_key, 10)
-            results = await pipe.execute()
-
-        message_count = int(results[0])
+        message_count = int(
+            await redis.eval(
+                RATE_LIMIT_SCRIPT,
+                1,
+                rate_limit_key,
+                CHAT_RATE_WINDOW_SECONDS,
+            )
+        )
 
     except Exception as exc:
         raise HTTPException(
@@ -46,18 +75,37 @@ async def send_chat_message(
             detail="Chat service is temporarily unavailable.",
         ) from exc
 
-    if message_count > 5:
+    if message_count > CHAT_RATE_LIMIT:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="You can send only 5 messages every 10 seconds.",
+            headers={"Retry-After": str(CHAT_RATE_WINDOW_SECONDS)},
         )
 
-    # Moderate the message using Gemini.
+    # --------------------------------------------------
+    # 3. AI moderation using Groq.
+    # --------------------------------------------------
     try:
-        is_approved = await __import__("asyncio").to_thread(
+        is_approved = await asyncio.to_thread(
             moderate_chat_message,
             message_text,
         )
+
+    except ModerationRateLimitError as exc:
+        headers = (
+            {"Retry-After": str(exc.retry_after)}
+            if exc.retry_after
+            else None
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Chat moderation has reached its AI request limit. "
+                "Please try again later."
+            ),
+            headers=headers,
+        ) from exc
 
     except Exception as exc:
         raise HTTPException(
@@ -65,13 +113,16 @@ async def send_chat_message(
             detail="Message moderation is temporarily unavailable.",
         ) from exc
 
+    # Reject messages that violate moderation policy.
     if not is_approved:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Your message was blocked by chat moderation.",
         )
 
-    # Save the approved message.
+    # --------------------------------------------------
+    # 4. Save approved message in PostgreSQL.
+    # --------------------------------------------------
     chat_message = ChatMessage(
         user_id=user.id,
         match_id=match_id,
@@ -87,12 +138,15 @@ async def send_chat_message(
 
     except Exception as exc:
         db.rollback()
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to save chat message.",
         ) from exc
 
-    # Broadcast the saved message to connected fans.
+    # --------------------------------------------------
+    # 5. Broadcast message to connected fans using Redis.
+    # --------------------------------------------------
     try:
         await manager.broadcast(
             match_id,
@@ -108,8 +162,8 @@ async def send_chat_message(
         )
 
     except Exception:
-        # The message is already saved. Do not report it as unsaved.
-        # The database remains the source of truth.
+        # Message is already persisted.
+        # Database remains the source of truth.
         pass
 
     return chat_message

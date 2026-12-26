@@ -7,7 +7,7 @@ from app.models.player import Player
 from app.models.match_squad import MatchSquad
 
 
-DEMO_MATCH_ID = "demo-v2"
+DEMO_MATCH_ID = "demo"
 
 DEMO_TEAMS = [
     {
@@ -47,7 +47,7 @@ DEMO_TEAMS = [
 ]
 
 
-def seed_demo_v2():
+def seed_demo():
     db = SessionLocal()
 
     try:
@@ -99,10 +99,10 @@ def seed_demo_v2():
 
             db.add(match)
             db.commit()
-            print("Created demo-v2 match.")
+            print(f"Created {DEMO_MATCH_ID} match.")
 
         else:
-            print("demo-v2 match already exists.")
+            print(f"{DEMO_MATCH_ID} match already exists.")
 
         # 3. Create or retrieve players and add them to the match squad.
         for team_data in DEMO_TEAMS:
@@ -187,12 +187,12 @@ def seed_demo_v2():
             match.current_innings_id = innings.id
             db.commit()
 
-        print("\nDemo-v2 initialization completed.")
+        print("\nDemo initialization completed.")
         print("Match ID:", match.id)
         print("Current innings ID:", match.current_innings_id)
         print("Teams:", db.query(Team).count())
         print(
-            "Demo-v2 players:",
+            "Demo players:",
             db.query(MatchSquad)
             .filter(MatchSquad.match_id == DEMO_MATCH_ID)
             .count(),
@@ -207,4 +207,4 @@ def seed_demo_v2():
 
 
 if __name__ == "__main__":
-    seed_demo_v2()
+    seed_demo()

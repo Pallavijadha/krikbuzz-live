@@ -1,4 +1,4 @@
-
+﻿
 import asyncio
 from contextlib import asynccontextmanager
 
@@ -14,6 +14,7 @@ from app.api.routes import (
     websocket,
     predictions,
     chat,
+    commentary,
     ask,
     admin,
 )
@@ -119,6 +120,11 @@ app.include_router(
 )
 
 app.include_router(
+    commentary.router,
+    prefix="/api/matches",
+)
+
+app.include_router(
     ask.router,
     prefix="/api/matches",
     tags=["Ask the Match"],
@@ -138,3 +144,6 @@ def root():
     return {
         "message": "Welcome to Krikbuzz Live API"
     }
+
+
+app.include_router(admin.router, prefix="/api", tags=["Matches"])

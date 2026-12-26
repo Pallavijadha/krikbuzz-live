@@ -1,4 +1,3 @@
-
 from pydantic import BaseModel, ConfigDict
 
 
@@ -13,6 +12,7 @@ class InningsResponse(BaseModel):
     overs: str
     run_rate: float
     status: str
+    prediction_target_over: int | None = None
 
     model_config = ConfigDict(from_attributes=True)
 

@@ -23,9 +23,6 @@ WORKER_POLL_INTERVAL = 1
 PARTIAL_BATCH_WAIT = 8
 RETRY_INTERVAL = 10
 
-# A daily quota exhaustion should not trigger repeated API requests.
-DAILY_QUOTA_PAUSE = 24 * 60 * 60
-
 client = (
     Groq(api_key=settings.GROQ_API_KEY)
     if settings.GROQ_API_KEY
@@ -205,11 +202,24 @@ Delivery data:
                 seq = item.get("seq")
                 commentary_text = item.get("commentary_text")
 
-                if seq not in expected_sequences:
-                    raise ValueError(
-                        f"Unexpected commentary sequence: {seq}"
+                # Ignore invalid sequence values.
+                if type(seq) is not int:
+                    logger.warning(
+                        "Ignoring invalid commentary sequence: %s",
+                        seq,
                     )
+                    continue
 
+                # Ignore additional sequences returned by the model.
+                # These were not requested and must not be saved.
+                if seq not in expected_sequences:
+                    logger.warning(
+                        "Ignoring unexpected commentary sequence: %s",
+                        seq,
+                    )
+                    continue
+
+                # Never accept duplicate requested sequences.
                 if seq in generated_by_seq:
                     raise ValueError(
                         f"Duplicate commentary sequence: {seq}"
@@ -234,9 +244,15 @@ Delivery data:
 
                 generated_by_seq[seq] = commentary_text
 
+            # Every requested sequence must have commentary.
             if set(generated_by_seq) != expected_sequences:
+                missing_sequences = (
+                    expected_sequences - set(generated_by_seq)
+                )
+
                 raise ValueError(
-                    "Commentary is missing one or more sequences."
+                    "Commentary is missing requested sequences: "
+                    f"{sorted(missing_sequences)}"
                 )
 
             events = []
@@ -320,21 +336,14 @@ def is_daily_quota_error(error: RateLimitError) -> bool:
 
 
 def get_initial_commentary_cursor(match_id: str) -> int:
-    """Start after the latest existing commentary."""
+    """
+    Start after the latest existing ball.
+
+    Historical deliveries are not regenerated when the backend starts.
+    Only new live deliveries are processed.
+    """
 
     with SessionLocal() as db:
-        latest_commentary_seq = db.scalar(
-            select(func.max(Ball.seq))
-            .join(
-                Commentary,
-                Commentary.ball_id == Ball.id,
-            )
-            .where(Ball.match_id == match_id)
-        )
-
-        if latest_commentary_seq is not None:
-            return latest_commentary_seq
-
         latest_ball_seq = db.scalar(
             select(func.max(Ball.seq)).where(
                 Ball.match_id == match_id

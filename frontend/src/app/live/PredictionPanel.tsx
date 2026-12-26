@@ -6,14 +6,11 @@ import { authenticatedFetch } from "@/lib/auth";
 
 type PredictionPanelProps = {
   matchId: string;
-  inningsId: number;
   inningsNumber: number;
   legalBalls: number;
   inningsStatus: string;
-  balls: {
-    innings_id: number;
-    over_number: number;
-  }[];
+  targetOver: number | null;
+  refreshMatch: () => Promise<void>;
 };
 
 type LeaderboardEntry = {
@@ -29,11 +26,11 @@ const BUCKETS = ["0-5", "6-10", "11+"] as const;
 
 export default function PredictionPanel({
   matchId,
-  inningsId,
   inningsNumber,
   legalBalls,
   inningsStatus,
-  balls,
+  targetOver,
+  refreshMatch,
 }: PredictionPanelProps) {
   const [selectedBucket, setSelectedBucket] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -42,21 +39,10 @@ export default function PredictionPanel({
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [leaderboardError, setLeaderboardError] = useState("");
 
-  const currentOver = Math.floor(legalBalls / 6) + 1;
-
-  const currentOverStarted = balls.some(
-    (ball) =>
-      ball.innings_id === inningsId &&
-      ball.over_number === currentOver
-  );
-
-  const targetOver = currentOverStarted
-    ? currentOver + 1
-    : currentOver;
-
   const predictionAllowed =
     inningsStatus === "in_progress" &&
     legalBalls < 120 &&
+    targetOver !== null &&
     targetOver <= 20;
 
   const completedOvers = Math.floor(legalBalls / 6);
@@ -84,9 +70,16 @@ export default function PredictionPanel({
   }, [matchId, completedOvers]);
 
   async function submitPrediction() {
-    if (!selectedBucket || submitting || !predictionAllowed) {
+    if (
+      !selectedBucket ||
+      submitting ||
+      !predictionAllowed ||
+      targetOver === null
+    ) {
       return;
     }
+
+    const submittedOver = targetOver;
 
     setSubmitting(true);
     setMessage("");
@@ -102,7 +95,7 @@ export default function PredictionPanel({
           },
           body: JSON.stringify({
             innings: inningsNumber,
-            over: targetOver,
+            over: submittedOver,
             bucket: selectedBucket,
           }),
         }
@@ -121,6 +114,12 @@ export default function PredictionPanel({
         ) {
           setSuccess(true);
           setMessage("You have already submitted a prediction for this over.");
+        } else if (
+          errorMessage.toLowerCase().includes("upcoming over")
+        ) {
+          setSelectedBucket("");
+          setMessage(errorMessage);
+          void refreshMatch();
         } else {
           setMessage(errorMessage);
         }
@@ -129,7 +128,7 @@ export default function PredictionPanel({
       }
 
       setSuccess(true);
-      setMessage(`Prediction submitted for over ${targetOver}!`);
+      setMessage(`Prediction submitted for over ${submittedOver}!`);
       setSelectedBucket("");
     } catch {
       setMessage("Unable to connect to the server. Please try again.");
@@ -160,7 +159,7 @@ export default function PredictionPanel({
         </p>
 
         <p className="mt-1 text-2xl font-bold">
-          Over {targetOver <= 20 ? targetOver : "Unavailable"}
+          Over {targetOver !== null ? targetOver : "Unavailable"}
         </p>
 
         <p className="mt-1 text-xs text-slate-400">
