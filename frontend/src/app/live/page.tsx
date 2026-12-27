@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -7,8 +6,10 @@ import { getToken, getUser, logout, authenticatedFetch } from "@/lib/auth";
 import styles from "../page.module.css";
 import PredictionPanel from "./PredictionPanel";
 import ChatPanel, { type ChatMessage } from "./ChatPanel";
+import AskMatchPanel from "./AskMatchPanel";
 
 const MATCH_ID = "demo";
+
 const API_URL = (
     process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8001"
 ).replace(/\/$/, "");
@@ -77,12 +78,14 @@ type Commentary = {
     ai_provider: string;
     created_at: string;
 };
+
 function deliveryLabel(ball: Ball) {
     if (ball.is_wicket) return "W";
     if (ball.extra_type === "wide") return `${ball.total_runs}wd`;
     if (ball.extra_type === "no_ball") return `${ball.total_runs}nb`;
     if (ball.extra_type === "bye") return `${ball.total_runs}b`;
     if (ball.extra_type === "leg_bye") return `${ball.total_runs}lb`;
+
     return String(ball.total_runs);
 }
 
@@ -91,6 +94,7 @@ function deliveryClass(ball: Ball) {
     if (ball.total_runs === 4) return styles.four;
     if (ball.total_runs === 6) return styles.six;
     if (ball.total_runs > 0) return styles.runs;
+
     return styles.dot;
 }
 
@@ -108,9 +112,11 @@ export default function Home() {
     const [balls, setBalls] = useState<Ball[]>([]);
     const [liveChatMessages, setLiveChatMessages] = useState<ChatMessage[]>([]);
     const [commentaries, setCommentaries] = useState<Commentary[]>([]);
+
     const [connection, setConnection] = useState<
         "connecting" | "live" | "offline"
     >("connecting");
+
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
 
@@ -186,220 +192,122 @@ export default function Home() {
             cancelled = true;
         };
     }, [authChecking]);
-    // Prevent simultaneous REST requests.
-    // const refreshMatch = useCallback(async () => {
-    //     if (!mounted.current) return;
 
-    //     if (refreshInFlight.current) {
-    //         refreshQueued.current = true;
-    //         return;
-    //     }
+    // Prevent simultaneous REST requests and recover missed balls.
+    const refreshMatch = useCallback(async () => {
+        if (!mounted.current) return;
 
-    //     refreshInFlight.current = true;
-
-    //     try {
-    //         const [matchResponse, ballsResponse] = await Promise.all([
-    //             fetch(`${API_URL}/api/matches/${MATCH_ID}`, {
-    //                 cache: "no-store",
-    //             }),
-    //             fetch(
-    //                 `${API_URL}/api/matches/${MATCH_ID}/balls?since=${lastSeq.current}`,
-    //                 { cache: "no-store" }
-    //             ),
-    //         ]);
-
-    //         if (!matchResponse.ok) {
-    //             throw new Error(`Match API returned ${matchResponse.status}`);
-    //         }
-
-    //         if (!ballsResponse.ok) {
-    //             throw new Error(`Ball feed API returned ${ballsResponse.status}`);
-    //         }
-
-    //         const matchData: Match = await matchResponse.json();
-    //         const ballsData = await ballsResponse.json();
-
-    //         const incoming: Ball[] = Array.isArray(ballsData)
-    //             ? ballsData
-    //             : ballsData.balls || [];
-
-    //         if (!mounted.current) return;
-
-    //         setMatch(matchData);
-
-    //         if (incoming.length > 0) {
-    //             const validBalls = incoming.filter(
-    //                 (ball) =>
-    //                     Number.isInteger(ball.seq) && ball.seq > 0
-    //             );
-
-    //             if (validBalls.length > 0) {
-    //                 setBalls((previous) => {
-    //                     const merged = new Map(
-    //                         previous.map((ball) => [ball.seq, ball])
-    //                     );
-
-    //                     validBalls.forEach((ball) => {
-    //                         merged.set(ball.seq, ball);
-    //                     });
-
-    //                     return Array.from(merged.values())
-    //                         .sort((a, b) => a.seq - b.seq)
-    //                         .slice(-40);
-    //                 });
-
-    //                 lastSeq.current = Math.max(
-    //                     lastSeq.current,
-    //                     ...validBalls.map((ball) => ball.seq)
-    //                 );
-    //             }
-    //         }
-
-    //         setError("");
-    //     } catch (err) {
-    //         if (mounted.current) {
-    //             setError(
-    //                 err instanceof Error
-    //                     ? err.message
-    //                     : "Unable to load match data."
-    //             );
-    //         }
-    //     } finally {
-    //         refreshInFlight.current = false;
-
-    //         if (mounted.current) {
-    //             setLoading(false);
-    //         }
-
-    //         // Run at most one additional refresh for queued events.
-    //         if (refreshQueued.current) {
-    //             refreshQueued.current = false;
-
-    //             if (mounted.current) {
-    //                 queueMicrotask(() => {
-    //                     void refreshMatch();
-    //                 });
-    //             }
-    //         }
-    //     }
-    // }, []);
-
-const refreshMatch = useCallback(async () => {
-    if (!mounted.current) return;
-
-    if (refreshInFlight.current) {
-        refreshQueued.current = true;
-        return;
-    }
-
-    refreshInFlight.current = true;
-
-    try {
-        const matchResponse = await fetch(
-            `${API_URL}/api/matches/${MATCH_ID}`,
-            { cache: "no-store" }
-        );
-
-        if (!matchResponse.ok) {
-            throw new Error(`Match API returned ${matchResponse.status}`);
+        if (refreshInFlight.current) {
+            refreshQueued.current = true;
+            return;
         }
 
-        const matchData: Match = await matchResponse.json();
+        refreshInFlight.current = true;
 
-        // Recover every missed ball in batches.
-        const incoming: Ball[] = [];
-        let cursor = lastSeq.current;
-        const batchSize = 500;
-
-        while (true) {
-            const ballsResponse = await fetch(
-                `${API_URL}/api/matches/${MATCH_ID}/balls?since=${cursor}&limit=${batchSize}`,
+        try {
+            const matchResponse = await fetch(
+                `${API_URL}/api/matches/${MATCH_ID}`,
                 { cache: "no-store" }
             );
 
-            if (!ballsResponse.ok) {
-                throw new Error(
-                    `Ball feed API returned ${ballsResponse.status}`
+            if (!matchResponse.ok) {
+                throw new Error(`Match API returned ${matchResponse.status}`);
+            }
+
+            const matchData: Match = await matchResponse.json();
+
+            // Recover every missed ball in batches.
+            const incoming: Ball[] = [];
+            let cursor = lastSeq.current;
+            const batchSize = 500;
+
+            while (true) {
+                const ballsResponse = await fetch(
+                    `${API_URL}/api/matches/${MATCH_ID}/balls?since=${cursor}&limit=${batchSize}`,
+                    { cache: "no-store" }
+                );
+
+                if (!ballsResponse.ok) {
+                    throw new Error(
+                        `Ball feed API returned ${ballsResponse.status}`
+                    );
+                }
+
+                const ballsData = await ballsResponse.json();
+
+                const page: Ball[] = Array.isArray(ballsData)
+                    ? ballsData
+                    : ballsData.balls || [];
+
+                const validPage = page
+                    .filter(
+                        (ball) =>
+                            Number.isInteger(ball.seq) &&
+                            ball.seq > cursor
+                    )
+                    .sort((a, b) => a.seq - b.seq);
+
+                if (validPage.length === 0) break;
+
+                incoming.push(...validPage);
+
+                cursor = validPage[validPage.length - 1].seq;
+
+                if (page.length < batchSize) break;
+            }
+
+            if (!mounted.current) return;
+
+            setMatch(matchData);
+
+            if (incoming.length > 0) {
+                setBalls((previous) => {
+                    const merged = new Map(
+                        previous.map((ball) => [ball.seq, ball])
+                    );
+
+                    incoming.forEach((ball) => {
+                        merged.set(ball.seq, ball);
+                    });
+
+                    return Array.from(merged.values())
+                        .sort((a, b) => a.seq - b.seq)
+                        .slice(-40);
+                });
+
+                lastSeq.current = Math.max(
+                    lastSeq.current,
+                    ...incoming.map((ball) => ball.seq)
                 );
             }
 
-            const ballsData = await ballsResponse.json();
-
-            const page: Ball[] = Array.isArray(ballsData)
-                ? ballsData
-                : ballsData.balls || [];
-
-            const validPage = page
-                .filter(
-                    (ball) =>
-                        Number.isInteger(ball.seq) &&
-                        ball.seq > cursor
-                )
-                .sort((a, b) => a.seq - b.seq);
-
-            // Stop if the server returned no new sequence numbers.
-            if (validPage.length === 0) break;
-
-            incoming.push(...validPage);
-
-            cursor = validPage[validPage.length - 1].seq;
-
-            if (page.length < batchSize) break;
-        }
-
-        if (!mounted.current) return;
-
-        setMatch(matchData);
-
-        if (incoming.length > 0) {
-            setBalls((previous) => {
-                const merged = new Map(
-                    previous.map((ball) => [ball.seq, ball])
+            setError("");
+        } catch (err) {
+            if (mounted.current) {
+                setError(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to load match data."
                 );
-
-                incoming.forEach((ball) => {
-                    merged.set(ball.seq, ball);
-                });
-
-                return Array.from(merged.values())
-                    .sort((a, b) => a.seq - b.seq)
-                    .slice(-40);
-            });
-
-            lastSeq.current = Math.max(
-                lastSeq.current,
-                ...incoming.map((ball) => ball.seq)
-            );
-        }
-
-        setError("");
-    } catch (err) {
-        if (mounted.current) {
-            setError(
-                err instanceof Error
-                    ? err.message
-                    : "Unable to load match data."
-            );
-        }
-    } finally {
-        refreshInFlight.current = false;
-
-        if (mounted.current) {
-            setLoading(false);
-        }
-
-        if (refreshQueued.current) {
-            refreshQueued.current = false;
+            }
+        } finally {
+            refreshInFlight.current = false;
 
             if (mounted.current) {
-                queueMicrotask(() => {
-                    void refreshMatch();
-                });
+                setLoading(false);
+            }
+
+            if (refreshQueued.current) {
+                refreshQueued.current = false;
+
+                if (mounted.current) {
+                    queueMicrotask(() => {
+                        void refreshMatch();
+                    });
+                }
             }
         }
-    }
-}, []);
-
+    }, []);
 
     // Start live feed only after authentication succeeds.
     useEffect(() => {
@@ -448,7 +356,7 @@ const refreshMatch = useCallback(async () => {
                         Number.isInteger(message.seq) &&
                         message.seq > lastSeq.current
                     ) {
-                        // Coalesce multiple incoming events into one REST refresh.
+                        // Coalesce multiple events into one REST refresh.
                         if (refreshTimer) {
                             clearTimeout(refreshTimer);
                         }
@@ -630,15 +538,18 @@ const refreshMatch = useCallback(async () => {
 
                 <div className={styles.connection}>
                     <span
-                        className={`${styles.connectionDot} ${connection === "live" ? styles.online : ""
-                            }`}
+                        className={`${styles.connectionDot} ${
+                            connection === "live" ? styles.online : ""
+                        }`}
                     />
+
                     {connection === "live"
                         ? "LIVE UPDATES"
                         : connection === "connecting"
                             ? "CONNECTING"
                             : "RECONNECTING"}
                 </div>
+
                 <button
                     type="button"
                     onClick={handleLogout}
@@ -663,7 +574,9 @@ const refreshMatch = useCallback(async () => {
                         <div className={styles.eyebrow}>
                             INTERNATIONAL CRICKET
                         </div>
+
                         <h1>Match Centre</h1>
+
                         <p className={styles.subtitle}>
                             Live scores. Real-time action. AI-powered insights.
                         </p>
@@ -687,13 +600,14 @@ const refreshMatch = useCallback(async () => {
                     <div className={styles.scoreLayout}>
                         <div className={styles.team}>
                             <div className={`${styles.flag} ${styles.indiaFlag}`}>
-                                🇮🇳
+                                IND
                             </div>
 
                             <div>
                                 <div className={styles.teamName}>
                                     {match?.team_a || "India"}
                                 </div>
+
                                 <div className={styles.teamShort}>
                                     {match?.team_a_short || "IND"}
                                 </div>
@@ -702,7 +616,7 @@ const refreshMatch = useCallback(async () => {
 
                         <div className={styles.score}>
                             <div className={styles.scoreValue}>
-                                {loading ? "â€”" : score}
+                                {loading ? "-" : score}
                             </div>
 
                             <div className={styles.scoreOvers}>
@@ -716,12 +630,15 @@ const refreshMatch = useCallback(async () => {
                         </div>
 
                         <div className={`${styles.team} ${styles.teamRight}`}>
-                            <div className={styles.flag}>🇦🇺</div>
+                            <div className={styles.flag}>
+                                AUS
+                            </div>
 
                             <div>
                                 <div className={styles.teamName}>
                                     {match?.team_b || "Australia"}
                                 </div>
+
                                 <div className={styles.teamShort}>
                                     {match?.team_b_short || "AUS"}
                                 </div>
@@ -750,7 +667,7 @@ const refreshMatch = useCallback(async () => {
 
                         <div className={styles.stat}>
                             <span className={styles.statLabel}>INNINGS</span>
-                            <strong>{innings?.innings_number ?? "â€”"}</strong>
+                            <strong>{innings?.innings_number ?? "-"}</strong>
                         </div>
 
                         <div className={styles.stat}>
@@ -758,7 +675,7 @@ const refreshMatch = useCallback(async () => {
                             <strong>
                                 {balls.length
                                     ? deliveryLabel(balls[balls.length - 1])
-                                    : "â€”"}
+                                    : "-"}
                             </strong>
                         </div>
                     </div>
@@ -768,6 +685,7 @@ const refreshMatch = useCallback(async () => {
             {error && (
                 <div className={styles.errorBanner}>
                     <strong>Connection issue:</strong> {error}
+
                     <button onClick={() => void refreshMatch()}>
                         Retry
                     </button>
@@ -787,6 +705,7 @@ const refreshMatch = useCallback(async () => {
                             refreshMatch={refreshMatch}
                         />
                     )}
+
                     <section className={styles.panel} id="commentary">
                         <div className={styles.panelHeader}>
                             <div>
@@ -838,22 +757,34 @@ const refreshMatch = useCallback(async () => {
                                                 <div className={styles.ballDetails}>
                                                     <strong>
                                                         {ball.is_wicket
-                                                            ? `${ball.dismissed_player || "Wicket"
+                                                            ? `${
+                                                                ball.dismissed_player ||
+                                                                "Wicket"
                                                             } dismissed`
                                                             : ball.total_runs === 0
                                                                 ? "Dot ball"
-                                                                : `${ball.total_runs} run${ball.total_runs === 1 ? "" : "s"
+                                                                : `${
+                                                                    ball.total_runs
+                                                                } run${
+                                                                    ball.total_runs === 1
+                                                                        ? ""
+                                                                        : "s"
                                                                 }`}
                                                     </strong>
 
                                                     <span>
                                                         {ball.bowler || "Bowler"} to{" "}
                                                         {ball.striker || "Batter"}
+
                                                         {ball.extra_type
-                                                            ? ` Â· ${ball.extra_type.replace("_", " ")}`
+                                                            ? ` - ${ball.extra_type.replace(
+                                                                "_",
+                                                                " "
+                                                            )}`
                                                             : ""}
+
                                                         {ball.wicket_type
-                                                            ? ` Â· ${ball.wicket_type}`
+                                                            ? ` - ${ball.wicket_type}`
                                                             : ""}
                                                     </span>
                                                 </div>
@@ -911,6 +842,9 @@ const refreshMatch = useCallback(async () => {
                         liveMessages={liveChatMessages}
                     />
 
+                    {/* AI-powered Ask Match */}
+                    <AskMatchPanel matchId={MATCH_ID} />
+
                     <section className={styles.panel}>
                         <div className={styles.panelHeader}>
                             <div>
@@ -920,7 +854,7 @@ const refreshMatch = useCallback(async () => {
                                 <h2>At a Glance</h2>
                             </div>
 
-                            <span className={styles.sparkle}>âœ¦</span>
+                            <span className={styles.sparkle}>AI</span>
                         </div>
 
                         <div className={styles.snapshotScore}>
@@ -953,13 +887,13 @@ const refreshMatch = useCallback(async () => {
                         </div>
                     </section>
 
-                                        <section
+                    <section
                         className={`${styles.panel} ${styles.aiPanel}`}
                     >
                         <div className={styles.aiIcon}>AI</div>
 
                         <div className={styles.sectionEyebrow}>
-                            GROQ AI COMMENTARY
+                            AI COMMENTARY
                         </div>
 
                         <div className={styles.aiHeading}>
@@ -989,6 +923,7 @@ const refreshMatch = useCallback(async () => {
                                             <span>
                                                 Innings {item.innings_number}
                                             </span>
+
                                             <span>
                                                 Over {item.over_number}.{item.ball_number}
                                             </span>
@@ -1019,8 +954,9 @@ const refreshMatch = useCallback(async () => {
 
                         <div className={styles.feedStatus}>
                             <span
-                                className={`${styles.connectionDot} ${connection === "live" ? styles.online : ""
-                                    }`}
+                                className={`${styles.connectionDot} ${
+                                    connection === "live" ? styles.online : ""
+                                }`}
                             />
 
                             <div>
@@ -1032,7 +968,7 @@ const refreshMatch = useCallback(async () => {
                                             : "Reconnecting..."}
                                 </strong>
 
-                                <small>WebSocket Â· Match {MATCH_ID}</small>
+                                <small>WebSocket - Match {MATCH_ID}</small>
                             </div>
                         </div>
 
@@ -1056,6 +992,5 @@ const refreshMatch = useCallback(async () => {
         </main>
     );
 }
-
 
 
